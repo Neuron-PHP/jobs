@@ -22,6 +22,41 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	private int $_retryAfter = 90; // seconds
 
 	/**
+	 * How the connection was opened, so a lost one can be opened again. Null
+	 * when the connection was handed in: it belongs to the caller, who also
+	 * holds it, and replacing it here would leave the two out of step.
+	 */
+	private ?array $_connectionConfig = null;
+
+	/**
+	 * Depth of retryOnLostConnection() calls in progress. Only the outermost
+	 * one retries, so an operation that calls another (failed() calls delete())
+	 * reconnects once rather than at every level.
+	 */
+	private int $_operationDepth = 0;
+
+	/**
+	 * SQLSTATEs for a connection that is gone: the 08 class (connection
+	 * exception) and PostgreSQL's admin_shutdown.
+	 */
+	private const LOST_CONNECTION_SQLSTATES = [ '08000', '08001', '08003', '08004', '08006', '08007', '57P01' ];
+
+	/**
+	 * PDO does not always map a dropped connection onto one of the SQLSTATEs
+	 * above; pdo_pgsql reports a closed socket as a generic HY000. These are the
+	 * messages it, pdo_mysql and libpq use for one.
+	 */
+	private const LOST_CONNECTION_MESSAGES = [
+		'server closed the connection',
+		'no connection to the server',
+		'connection not open',
+		'terminating connection',
+		'SSL connection has been closed',
+		'gone away',
+		'Lost connection to',
+	];
+
+	/**
 	 * Maximum number of times pop() re-queries after losing a reservation race
 	 * to another worker before giving up for this poll.
 	 */
@@ -37,7 +72,12 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function __construct( array $config, ?\PDO $connection = null )
 	{
-		$this->_connection = $connection ?? $this->createConnection( $config );
+		if( $connection === null )
+		{
+			$this->_connectionConfig = $config;
+		}
+
+		$this->_connection = $connection ?? $this->connect( $config );
 		$this->_jobsTable = $config['jobs_table'] ?? 'jobs';
 		$this->_failedJobsTable = $config['failed_jobs_table'] ?? 'failed_jobs';
 		$this->_retryAfter = (int)( $config['retry_after'] ?? 90 );
@@ -61,6 +101,88 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	public function getRetryAfter(): int
 	{
 		return $this->_retryAfter;
+	}
+
+	/**
+	 * Run a queue operation, reopening the connection and running it once more
+	 * if it fails because the connection was lost.
+	 *
+	 * A long-lived process - a scheduler that runs for days, a worker - keeps
+	 * one connection for its lifetime. When the database restarts or drops idle
+	 * sessions, that connection is dead for good, and without this every later
+	 * push and pop fails until the process is restarted.
+	 *
+	 * Only a connection this queue opened is reopened; one handed in belongs to
+	 * the caller. Any other failure, or a second failure after reconnecting, is
+	 * thrown as it is.
+	 *
+	 * @template T
+	 * @param callable(): T $operation
+	 * @return T
+	 */
+	private function retryOnLostConnection( callable $operation ): mixed
+	{
+		$this->_operationDepth++;
+
+		try
+		{
+			return $operation();
+		}
+		catch( \PDOException $e )
+		{
+			if( $this->_operationDepth > 1 || $this->_connectionConfig === null || !self::isLostConnection( $e ) )
+			{
+				throw $e;
+			}
+
+			Log::warning( 'Queue database connection lost, reconnecting and retrying once: ' . $e->getMessage() );
+
+			$this->_connection = $this->connect( $this->_connectionConfig );
+
+			return $operation();
+		}
+		finally
+		{
+			$this->_operationDepth--;
+		}
+	}
+
+	/**
+	 * Whether a PDO failure means the connection itself is gone.
+	 *
+	 * @param \PDOException $e
+	 * @return bool
+	 */
+	private static function isLostConnection( \PDOException $e ): bool
+	{
+		$state = (string)( $e->errorInfo[0] ?? $e->getCode() );
+
+		if( in_array( $state, self::LOST_CONNECTION_SQLSTATES, true ) || in_array( (string)$e->getCode(), self::LOST_CONNECTION_SQLSTATES, true ) )
+		{
+			return true;
+		}
+
+		foreach( self::LOST_CONNECTION_MESSAGES as $needle )
+		{
+			if( stripos( $e->getMessage(), $needle ) !== false )
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Open a connection from the queue's configuration. Overridable so tests
+	 * can stand in for a database that goes away.
+	 *
+	 * @param array $config
+	 * @return \PDO
+	 */
+	protected function connect( array $config ): \PDO
+	{
+		return $this->createConnection( $config );
 	}
 
 	/**
@@ -116,27 +238,33 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function push( IJob $job, array $args = [], string $queue = 'default', int $delay = 0 ): string
 	{
+		// Built once, outside the retry, so a push retried after its INSERT had
+		// in fact committed fails on the duplicate id rather than queueing the
+		// job twice.
 		$queuedJob = QueuedJob::fromJob( $job, $args, $queue, $delay );
 
-		$sql = "INSERT INTO {$this->_jobsTable}
-			(id, queue, payload, attempts, reserved_at, available_at, created_at)
-			VALUES (:id, :queue, :payload, :attempts, :reserved_at, :available_at, :created_at)";
+		return $this->retryOnLostConnection( function() use( $queuedJob ) : string
+		{
+			$sql = "INSERT INTO {$this->_jobsTable}
+				(id, queue, payload, attempts, reserved_at, available_at, created_at)
+				VALUES (:id, :queue, :payload, :attempts, :reserved_at, :available_at, :created_at)";
 
-		$stmt = $this->_connection->prepare( $sql );
+			$stmt = $this->_connection->prepare( $sql );
 
-		$stmt->execute([
-			'id' => $queuedJob->getId(),
-			'queue' => $queuedJob->getQueue(),
-			'payload' => $queuedJob->getPayload(),
-			'attempts' => $queuedJob->getAttempts(),
-			'reserved_at' => $queuedJob->getReservedAt(),
-			'available_at' => $queuedJob->getAvailableAt(),
-			'created_at' => $queuedJob->getCreatedAt()
-		]);
+			$stmt->execute([
+				'id' => $queuedJob->getId(),
+				'queue' => $queuedJob->getQueue(),
+				'payload' => $queuedJob->getPayload(),
+				'attempts' => $queuedJob->getAttempts(),
+				'reserved_at' => $queuedJob->getReservedAt(),
+				'available_at' => $queuedJob->getAvailableAt(),
+				'created_at' => $queuedJob->getCreatedAt()
+			]);
 
-		Log::debug( "Job pushed to queue: {$queuedJob->getId()} ({$queuedJob->getJobClass()})" );
+			Log::debug( "Job pushed to queue: {$queuedJob->getId()} ({$queuedJob->getJobClass()})" );
 
-		return $queuedJob->getId();
+			return $queuedJob->getId();
+		} );
 	}
 
 	/**
@@ -144,31 +272,34 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function findPending( string $jobClass, array $args, string $queue ): ?string
 	{
-		$stmt = $this->_connection->prepare(
-			"SELECT id, payload FROM {$this->_jobsTable}
-			  WHERE queue = :queue AND reserved_at IS NULL
-			  ORDER BY available_at ASC, id ASC"
-		);
-
-		$stmt->execute( [ 'queue' => $queue ] );
-
-		// Compared as they come back out of the payload, so an int argument
-		// matches the int it was stored as and not a numeric string.
-		$args = json_decode( json_encode( $args, JSON_THROW_ON_ERROR ), true );
-
-		while( $row = $stmt->fetch( \PDO::FETCH_ASSOC ) )
+		return $this->retryOnLostConnection( function() use( $jobClass, $args, $queue ) : ?string
 		{
-			$data = json_decode( (string)$row['payload'], true );
+			$stmt = $this->_connection->prepare(
+				"SELECT id, payload FROM {$this->_jobsTable}
+				  WHERE queue = :queue AND reserved_at IS NULL
+				  ORDER BY available_at ASC, id ASC"
+			);
 
-			if( is_array( $data ) && ( $data['class'] ?? null ) === $jobClass && ( $data['args'] ?? null ) === $args )
+			$stmt->execute( [ 'queue' => $queue ] );
+
+			// Compared as they come back out of the payload, so an int argument
+			// matches the int it was stored as and not a numeric string.
+			$args = json_decode( json_encode( $args, JSON_THROW_ON_ERROR ), true );
+
+			while( $row = $stmt->fetch( \PDO::FETCH_ASSOC ) )
 			{
-				$stmt->closeCursor();
+				$data = json_decode( (string)$row['payload'], true );
 
-				return (string)$row['id'];
+				if( is_array( $data ) && ( $data['class'] ?? null ) === $jobClass && ( $data['args'] ?? null ) === $args )
+				{
+					$stmt->closeCursor();
+
+					return (string)$row['id'];
+				}
 			}
-		}
 
-		return null;
+			return null;
+		} );
 	}
 
 	/**
@@ -176,14 +307,17 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function pop( string $queue = 'default' ): ?QueuedJob
 	{
-		$this->releaseExpiredJobs( $queue );
-
-		if( $this->supportsSkipLocked() )
+		return $this->retryOnLostConnection( function() use( $queue ) : ?QueuedJob
 		{
-			return $this->popWithRowLock( $queue );
-		}
+			$this->releaseExpiredJobs( $queue );
 
-		return $this->popWithCompareAndSet( $queue );
+			if( $this->supportsSkipLocked() )
+			{
+				return $this->popWithRowLock( $queue );
+			}
+
+			return $this->popWithCompareAndSet( $queue );
+		} );
 	}
 
 	/**
@@ -396,17 +530,20 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function release( QueuedJob $job, int $delay = 0 ): void
 	{
-		$sql = "UPDATE {$this->_jobsTable}
-			SET reserved_at = NULL, available_at = :available_at
-			WHERE id = :id";
+		$this->retryOnLostConnection( function() use( $job, $delay ) : void
+		{
+			$sql = "UPDATE {$this->_jobsTable}
+				SET reserved_at = NULL, available_at = :available_at
+				WHERE id = :id";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([
-			'available_at' => time() + $delay,
-			'id' => $job->getId()
-		]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([
+				'available_at' => time() + $delay,
+				'id' => $job->getId()
+			]);
 
-		Log::debug( "Job released back to queue: {$job->getId()}" );
+			Log::debug( "Job released back to queue: {$job->getId()}" );
+		} );
 	}
 
 	/**
@@ -414,12 +551,15 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function delete( QueuedJob $job ): void
 	{
-		$sql = "DELETE FROM {$this->_jobsTable} WHERE id = :id";
+		$this->retryOnLostConnection( function() use( $job ) : void
+		{
+			$sql = "DELETE FROM {$this->_jobsTable} WHERE id = :id";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'id' => $job->getId() ]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'id' => $job->getId() ]);
 
-		Log::debug( "Job deleted from queue: {$job->getId()}" );
+			Log::debug( "Job deleted from queue: {$job->getId()}" );
+		} );
 	}
 
 	/**
@@ -427,24 +567,27 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function failed( QueuedJob $job, \Throwable $exception ): void
 	{
-		// Insert into failed jobs table
-		$sql = "INSERT INTO {$this->_failedJobsTable}
-			(id, queue, payload, exception, failed_at)
-			VALUES (:id, :queue, :payload, :exception, :failed_at)";
+		$this->retryOnLostConnection( function() use( $job, $exception ) : void
+		{
+			// Insert into failed jobs table
+			$sql = "INSERT INTO {$this->_failedJobsTable}
+				(id, queue, payload, exception, failed_at)
+				VALUES (:id, :queue, :payload, :exception, :failed_at)";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([
-			'id' => $job->getId(),
-			'queue' => $job->getQueue(),
-			'payload' => $job->getPayload(),
-			'exception' => $this->formatException( $exception ),
-			'failed_at' => time()
-		]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([
+				'id' => $job->getId(),
+				'queue' => $job->getQueue(),
+				'payload' => $job->getPayload(),
+				'exception' => $this->formatException( $exception ),
+				'failed_at' => time()
+			]);
 
-		// Delete from jobs table
-		$this->delete( $job );
+			// Delete from jobs table
+			$this->delete( $job );
 
-		Log::error( "Job failed: {$job->getId()} - {$exception->getMessage()}" );
+			Log::error( "Job failed: {$job->getId()} - {$exception->getMessage()}" );
+		} );
 	}
 
 	/**
@@ -468,15 +611,18 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function size( string $queue = 'default' ): int
 	{
-		$sql = "SELECT COUNT(*) as count FROM {$this->_jobsTable}
-			WHERE queue = :queue AND reserved_at IS NULL";
+		return $this->retryOnLostConnection( function() use( $queue ) : int
+		{
+			$sql = "SELECT COUNT(*) as count FROM {$this->_jobsTable}
+				WHERE queue = :queue AND reserved_at IS NULL";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'queue' => $queue ]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'queue' => $queue ]);
 
-		$row = $stmt->fetch();
+			$row = $stmt->fetch();
 
-		return (int)( $row['count'] ?? 0 );
+			return (int)( $row['count'] ?? 0 );
+		} );
 	}
 
 	/**
@@ -484,29 +630,32 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function getStats( string $queue = 'default' ): array
 	{
-		$now = time();
+		return $this->retryOnLostConnection( function() use( $queue ) : array
+		{
+			$now = time();
 
-		$sql = "SELECT
-				SUM(CASE WHEN reserved_at IS NULL AND available_at <= :now1 THEN 1 ELSE 0 END) AS pending,
-				SUM(CASE WHEN reserved_at IS NULL AND available_at > :now2 THEN 1 ELSE 0 END) AS delayed,
-				SUM(CASE WHEN reserved_at IS NOT NULL THEN 1 ELSE 0 END) AS reserved,
-				MIN(CASE WHEN reserved_at IS NULL AND available_at <= :now3 THEN available_at END) AS oldest_available_at
-			FROM {$this->_jobsTable}
-			WHERE queue = :queue";
+			$sql = "SELECT
+					SUM(CASE WHEN reserved_at IS NULL AND available_at <= :now1 THEN 1 ELSE 0 END) AS pending,
+					SUM(CASE WHEN reserved_at IS NULL AND available_at > :now2 THEN 1 ELSE 0 END) AS delayed,
+					SUM(CASE WHEN reserved_at IS NOT NULL THEN 1 ELSE 0 END) AS reserved,
+					MIN(CASE WHEN reserved_at IS NULL AND available_at <= :now3 THEN available_at END) AS oldest_available_at
+				FROM {$this->_jobsTable}
+				WHERE queue = :queue";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'queue' => $queue, 'now1' => $now, 'now2' => $now, 'now3' => $now ]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'queue' => $queue, 'now1' => $now, 'now2' => $now, 'now3' => $now ]);
 
-		$row = $stmt->fetch() ?: [];
+			$row = $stmt->fetch() ?: [];
 
-		$oldest = $row['oldest_available_at'] ?? null;
+			$oldest = $row['oldest_available_at'] ?? null;
 
-		return [
-			'pending' => (int)( $row['pending'] ?? 0 ),
-			'delayed' => (int)( $row['delayed'] ?? 0 ),
-			'reserved' => (int)( $row['reserved'] ?? 0 ),
-			'oldest_pending_age' => $oldest === null ? null : max( 0, $now - (int)$oldest ),
-		];
+			return [
+				'pending' => (int)( $row['pending'] ?? 0 ),
+				'delayed' => (int)( $row['delayed'] ?? 0 ),
+				'reserved' => (int)( $row['reserved'] ?? 0 ),
+				'oldest_pending_age' => $oldest === null ? null : max( 0, $now - (int)$oldest ),
+			];
+		} );
 	}
 
 	/**
@@ -514,9 +663,12 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function getQueueNames(): array
 	{
-		$stmt = $this->_connection->query( "SELECT DISTINCT queue FROM {$this->_jobsTable} ORDER BY queue" );
+		return $this->retryOnLostConnection( function() : array
+		{
+			$stmt = $this->_connection->query( "SELECT DISTINCT queue FROM {$this->_jobsTable} ORDER BY queue" );
 
-		return array_map( 'strval', $stmt->fetchAll( \PDO::FETCH_COLUMN ) ?: [] );
+			return array_map( 'strval', $stmt->fetchAll( \PDO::FETCH_COLUMN ) ?: [] );
+		} );
 	}
 
 	/**
@@ -524,32 +676,35 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function listJobs( string $queue, JobState $state, int $limit = 50, int $offset = 0 ): array
 	{
-		$limit = max( 1, $limit );
-		$offset = max( 0, $offset );
-
-		$order = $state === JobState::Reserved ? 'reserved_at ASC, id ASC' : 'available_at ASC, id ASC';
-
-		$sql = "SELECT * FROM {$this->_jobsTable}
-			WHERE queue = :queue AND {$this->statePredicate( $state )}
-			ORDER BY {$order}
-			LIMIT {$limit} OFFSET {$offset}";
-
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute( $this->stateParams( $state, [ 'queue' => $queue ] ) );
-
-		$jobs = [];
-
-		while( $row = $stmt->fetch( \PDO::FETCH_ASSOC ) )
+		return $this->retryOnLostConnection( function() use( $queue, $state, $limit, $offset ) : array
 		{
-			$job = $this->hydrateRow( $row );
+			$limit = max( 1, $limit );
+			$offset = max( 0, $offset );
 
-			if( $job !== null )
+			$order = $state === JobState::Reserved ? 'reserved_at ASC, id ASC' : 'available_at ASC, id ASC';
+
+			$sql = "SELECT * FROM {$this->_jobsTable}
+				WHERE queue = :queue AND {$this->statePredicate( $state )}
+				ORDER BY {$order}
+				LIMIT {$limit} OFFSET {$offset}";
+
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute( $this->stateParams( $state, [ 'queue' => $queue ] ) );
+
+			$jobs = [];
+
+			while( $row = $stmt->fetch( \PDO::FETCH_ASSOC ) )
 			{
-				$jobs[] = $job;
-			}
-		}
+				$job = $this->hydrateRow( $row );
 
-		return $jobs;
+				if( $job !== null )
+				{
+					$jobs[] = $job;
+				}
+			}
+
+			return $jobs;
+		} );
 	}
 
 	/**
@@ -557,15 +712,18 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function countJobs( string $queue, JobState $state ): int
 	{
-		$sql = "SELECT COUNT(*) AS count FROM {$this->_jobsTable}
-			WHERE queue = :queue AND {$this->statePredicate( $state )}";
+		return $this->retryOnLostConnection( function() use( $queue, $state ) : int
+		{
+			$sql = "SELECT COUNT(*) AS count FROM {$this->_jobsTable}
+				WHERE queue = :queue AND {$this->statePredicate( $state )}";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute( $this->stateParams( $state, [ 'queue' => $queue ] ) );
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute( $this->stateParams( $state, [ 'queue' => $queue ] ) );
 
-		$row = $stmt->fetch( \PDO::FETCH_ASSOC );
+			$row = $stmt->fetch( \PDO::FETCH_ASSOC );
 
-		return (int)( $row['count'] ?? 0 );
+			return (int)( $row['count'] ?? 0 );
+		} );
 	}
 
 	/**
@@ -573,12 +731,15 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function findJob( string $id ): ?QueuedJob
 	{
-		$stmt = $this->_connection->prepare( "SELECT * FROM {$this->_jobsTable} WHERE id = :id" );
-		$stmt->execute( [ 'id' => $id ] );
+		return $this->retryOnLostConnection( function() use( $id ) : ?QueuedJob
+		{
+			$stmt = $this->_connection->prepare( "SELECT * FROM {$this->_jobsTable} WHERE id = :id" );
+			$stmt->execute( [ 'id' => $id ] );
 
-		$row = $stmt->fetch( \PDO::FETCH_ASSOC );
+			$row = $stmt->fetch( \PDO::FETCH_ASSOC );
 
-		return $row ? $this->hydrateRow( $row ) : null;
+			return $row ? $this->hydrateRow( $row ) : null;
+		} );
 	}
 
 	/**
@@ -586,18 +747,21 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function deleteJob( string $id ): bool
 	{
-		$stmt = $this->_connection->prepare(
-			"DELETE FROM {$this->_jobsTable} WHERE id = :id AND reserved_at IS NULL"
-		);
-		$stmt->execute( [ 'id' => $id ] );
-
-		if( $stmt->rowCount() > 0 )
+		return $this->retryOnLostConnection( function() use( $id ) : bool
 		{
-			Log::info( "Job removed from queue: {$id}" );
-			return true;
-		}
+			$stmt = $this->_connection->prepare(
+				"DELETE FROM {$this->_jobsTable} WHERE id = :id AND reserved_at IS NULL"
+			);
+			$stmt->execute( [ 'id' => $id ] );
 
-		return false;
+			if( $stmt->rowCount() > 0 )
+			{
+				Log::info( "Job removed from queue: {$id}" );
+				return true;
+			}
+
+			return false;
+		} );
 	}
 
 	/**
@@ -605,28 +769,31 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function releaseNow( string $id ): bool
 	{
-		$job = $this->findJob( $id );
-
-		if( $job === null || $job->getReservedAt() !== null )
+		return $this->retryOnLostConnection( function() use( $id ) : bool
 		{
-			return false;
-		}
+			$job = $this->findJob( $id );
 
-		$now = time();
+			if( $job === null || $job->getReservedAt() !== null )
+			{
+				return false;
+			}
 
-		if( $job->getAvailableAt() <= $now )
-		{
-			return true;
-		}
+			$now = time();
 
-		$stmt = $this->_connection->prepare(
-			"UPDATE {$this->_jobsTable} SET available_at = :now WHERE id = :id AND reserved_at IS NULL"
-		);
-		$stmt->execute( [ 'now' => $now, 'id' => $id ] );
+			if( $job->getAvailableAt() <= $now )
+			{
+				return true;
+			}
 
-		Log::info( "Job released to run now: {$id}" );
+			$stmt = $this->_connection->prepare(
+				"UPDATE {$this->_jobsTable} SET available_at = :now WHERE id = :id AND reserved_at IS NULL"
+			);
+			$stmt->execute( [ 'now' => $now, 'id' => $id ] );
 
-		return $stmt->rowCount() > 0;
+			Log::info( "Job released to run now: {$id}" );
+
+			return $stmt->rowCount() > 0;
+		} );
 	}
 
 	/**
@@ -634,19 +801,22 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function listFailedJobs( int $limit = 50, int $offset = 0, ?string $queue = null ): array
 	{
-		$limit = max( 1, $limit );
-		$offset = max( 0, $offset );
+		return $this->retryOnLostConnection( function() use( $limit, $offset, $queue ) : array
+		{
+			$limit = max( 1, $limit );
+			$offset = max( 0, $offset );
 
-		$where = $queue === null ? '' : 'WHERE queue = :queue';
+			$where = $queue === null ? '' : 'WHERE queue = :queue';
 
-		$sql = "SELECT * FROM {$this->_failedJobsTable} {$where}
-			ORDER BY failed_at DESC, id DESC
-			LIMIT {$limit} OFFSET {$offset}";
+			$sql = "SELECT * FROM {$this->_failedJobsTable} {$where}
+				ORDER BY failed_at DESC, id DESC
+				LIMIT {$limit} OFFSET {$offset}";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute( $queue === null ? [] : [ 'queue' => $queue ] );
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute( $queue === null ? [] : [ 'queue' => $queue ] );
 
-		return $stmt->fetchAll( \PDO::FETCH_ASSOC ) ?: [];
+			return $stmt->fetchAll( \PDO::FETCH_ASSOC ) ?: [];
+		} );
 	}
 
 	/**
@@ -654,14 +824,17 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function countFailedJobs( ?string $queue = null ): int
 	{
-		$where = $queue === null ? '' : 'WHERE queue = :queue';
+		return $this->retryOnLostConnection( function() use( $queue ) : int
+		{
+			$where = $queue === null ? '' : 'WHERE queue = :queue';
 
-		$stmt = $this->_connection->prepare( "SELECT COUNT(*) AS count FROM {$this->_failedJobsTable} {$where}" );
-		$stmt->execute( $queue === null ? [] : [ 'queue' => $queue ] );
+			$stmt = $this->_connection->prepare( "SELECT COUNT(*) AS count FROM {$this->_failedJobsTable} {$where}" );
+			$stmt->execute( $queue === null ? [] : [ 'queue' => $queue ] );
 
-		$row = $stmt->fetch( \PDO::FETCH_ASSOC );
+			$row = $stmt->fetch( \PDO::FETCH_ASSOC );
 
-		return (int)( $row['count'] ?? 0 );
+			return (int)( $row['count'] ?? 0 );
+		} );
 	}
 
 	/**
@@ -669,12 +842,15 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function findFailedJob( string $id ): ?array
 	{
-		$stmt = $this->_connection->prepare( "SELECT * FROM {$this->_failedJobsTable} WHERE id = :id" );
-		$stmt->execute( [ 'id' => $id ] );
+		return $this->retryOnLostConnection( function() use( $id ) : ?array
+		{
+			$stmt = $this->_connection->prepare( "SELECT * FROM {$this->_failedJobsTable} WHERE id = :id" );
+			$stmt->execute( [ 'id' => $id ] );
 
-		$row = $stmt->fetch( \PDO::FETCH_ASSOC );
+			$row = $stmt->fetch( \PDO::FETCH_ASSOC );
 
-		return $row ?: null;
+			return $row ?: null;
+		} );
 	}
 
 	/**
@@ -744,16 +920,19 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function clear( string $queue = 'default' ): int
 	{
-		$sql = "DELETE FROM {$this->_jobsTable} WHERE queue = :queue";
+		return $this->retryOnLostConnection( function() use( $queue ) : int
+		{
+			$sql = "DELETE FROM {$this->_jobsTable} WHERE queue = :queue";
 
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'queue' => $queue ]);
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'queue' => $queue ]);
 
-		$count = $stmt->rowCount();
+			$count = $stmt->rowCount();
 
-		Log::info( "Cleared {$count} jobs from queue: {$queue}" );
+			Log::info( "Cleared {$count} jobs from queue: {$queue}" );
 
-		return $count;
+			return $count;
+		} );
 	}
 
 	/**
@@ -761,11 +940,14 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function getFailedJobs(): array
 	{
-		$sql = "SELECT * FROM {$this->_failedJobsTable} ORDER BY failed_at DESC, id DESC";
+		return $this->retryOnLostConnection( function() : array
+		{
+			$sql = "SELECT * FROM {$this->_failedJobsTable} ORDER BY failed_at DESC, id DESC";
 
-		$stmt = $this->_connection->query( $sql );
+			$stmt = $this->_connection->query( $sql );
 
-		return $stmt->fetchAll();
+			return $stmt->fetchAll();
+		} );
 	}
 
 	/**
@@ -773,42 +955,45 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function retryFailedJob( string $id ): bool
 	{
-		// Get failed job
-		$sql = "SELECT * FROM {$this->_failedJobsTable} WHERE id = :id";
-
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'id' => $id ]);
-
-		$row = $stmt->fetch();
-
-		if( !$row )
+		return $this->retryOnLostConnection( function() use( $id ) : bool
 		{
-			return false;
-		}
+			// Get failed job
+			$sql = "SELECT * FROM {$this->_failedJobsTable} WHERE id = :id";
 
-		// Insert back into jobs table
-		$insertSql = "INSERT INTO {$this->_jobsTable}
-			(id, queue, payload, attempts, reserved_at, available_at, created_at)
-			VALUES (:id, :queue, :payload, 0, NULL, :available_at, :created_at)";
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'id' => $id ]);
 
-		$insertStmt = $this->_connection->prepare( $insertSql );
-		$insertStmt->execute([
-			'id' => uniqid( 'job_', true ), // New ID for retry
-			'queue' => $row['queue'],
-			'payload' => $row['payload'],
-			'available_at' => time(),
-			'created_at' => time()
-		]);
+			$row = $stmt->fetch();
 
-		// Delete from failed jobs
-		$deleteSql = "DELETE FROM {$this->_failedJobsTable} WHERE id = :id";
+			if( !$row )
+			{
+				return false;
+			}
 
-		$deleteStmt = $this->_connection->prepare( $deleteSql );
-		$deleteStmt->execute([ 'id' => $id ]);
+			// Insert back into jobs table
+			$insertSql = "INSERT INTO {$this->_jobsTable}
+				(id, queue, payload, attempts, reserved_at, available_at, created_at)
+				VALUES (:id, :queue, :payload, 0, NULL, :available_at, :created_at)";
 
-		Log::info( "Failed job retried: {$id}" );
+			$insertStmt = $this->_connection->prepare( $insertSql );
+			$insertStmt->execute([
+				'id' => uniqid( 'job_', true ), // New ID for retry
+				'queue' => $row['queue'],
+				'payload' => $row['payload'],
+				'available_at' => time(),
+				'created_at' => time()
+			]);
 
-		return true;
+			// Delete from failed jobs
+			$deleteSql = "DELETE FROM {$this->_failedJobsTable} WHERE id = :id";
+
+			$deleteStmt = $this->_connection->prepare( $deleteSql );
+			$deleteStmt->execute([ 'id' => $id ]);
+
+			Log::info( "Failed job retried: {$id}" );
+
+			return true;
+		} );
 	}
 
 	/**
@@ -816,18 +1001,21 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function forgetFailedJob( string $id ): bool
 	{
-		$sql = "DELETE FROM {$this->_failedJobsTable} WHERE id = :id";
-
-		$stmt = $this->_connection->prepare( $sql );
-		$stmt->execute([ 'id' => $id ]);
-
-		if( $stmt->rowCount() > 0 )
+		return $this->retryOnLostConnection( function() use( $id ) : bool
 		{
-			Log::info( "Failed job deleted: {$id}" );
-			return true;
-		}
+			$sql = "DELETE FROM {$this->_failedJobsTable} WHERE id = :id";
 
-		return false;
+			$stmt = $this->_connection->prepare( $sql );
+			$stmt->execute([ 'id' => $id ]);
+
+			if( $stmt->rowCount() > 0 )
+			{
+				Log::info( "Failed job deleted: {$id}" );
+				return true;
+			}
+
+			return false;
+		} );
 	}
 
 	/**
@@ -835,13 +1023,16 @@ class DatabaseQueue implements IQueue, IQueueStats, IUniqueQueue, IQueueInspecto
 	 */
 	public function clearFailedJobs(): int
 	{
-		$sql = "DELETE FROM {$this->_failedJobsTable}";
+		return $this->retryOnLostConnection( function() : int
+		{
+			$sql = "DELETE FROM {$this->_failedJobsTable}";
 
-		$stmt = $this->_connection->query( $sql );
-		$count = $stmt->rowCount();
+			$stmt = $this->_connection->query( $sql );
+			$count = $stmt->rowCount();
 
-		Log::info( "Cleared {$count} failed jobs" );
+			Log::info( "Cleared {$count} failed jobs" );
 
-		return $count;
+			return $count;
+		} );
 	}
 }
