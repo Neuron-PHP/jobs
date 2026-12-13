@@ -1,3 +1,5 @@
+* Added database queue restart logic.
+
 ## 0.2.29
 
 ## 0.2.28 2026-10-28
